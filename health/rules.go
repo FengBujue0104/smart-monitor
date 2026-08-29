@@ -152,9 +152,10 @@ func evaluateATA(d smart.Disk) []Violation {
 			if !smart.ATATemperatureAttributeForModel(d.Model, a.ID) {
 				break
 			}
-			// raw 值 48 位中，最低字节是当前温度（°C），高位字节可能是历史最高/最低。
+			// raw 值 48 位中，最低字节是当前温度（°C，按 smartmontools 以
+			// signed char 解析，低温盘报负值），高位字节可能是历史最高/最低。
 			// 来源：ATA8-ACS 温度属性布局 raw[0]=当前, raw[1]=最低, raw[2]=最高（厂牌差异）。
-			tempCur := int(a.Raw & 0xFF)
+			tempCur := int(int8(a.Raw & 0xFF))
 			if tempCur > 60 {
 				add(a, Critical, its(tempCur)+"°C", "≤ 60°C")
 			} else if tempCur > 55 {

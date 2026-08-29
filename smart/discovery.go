@@ -1,5 +1,10 @@
 package smart
 
+import (
+	"fmt"
+	"log"
+)
+
 // DiscoverWithFallback applies the same compatibility strategy to every scan:
 // native IOCTL first, then WMI for controllers that do not expose SMART over
 // the direct path (commonly some USB, RAID, and policy-restricted devices).
@@ -9,14 +14,43 @@ package smart
 func DiscoverWithFallback() ([]Disk, error) {
 	primary, err := Discover()
 	if err != nil || len(primary) == 0 {
-		return DiscoverWMI()
+		disks, err := DiscoverWMI()
+		logDiscoverySummary(disks, err)
+		return disks, err
 	}
 
 	fallback, wmiErr := DiscoverWMI()
 	if wmiErr != nil {
+		logDiscoverySummary(primary, nil)
 		return primary, nil
 	}
-	return MergeFallbackDisks(primary, fallback), nil
+	merged := MergeFallbackDisks(primary, fallback)
+	logDiscoverySummary(merged, nil)
+	return merged, nil
+}
+
+// logDiscoverySummary 把每块盘的关键诊断信息落到 smonitor.log：用户远程
+// 反馈“盘显示未读取”时，日志里要有盘清单与读取路径可供排查。
+func logDiscoverySummary(disks []Disk, err error) {
+	if err != nil {
+		log.Printf("[scan] failed: %v", err)
+		return
+	}
+	log.Printf("[scan] %d disk(s)", len(disks))
+	for _, d := range disks {
+		line := fmt.Sprintf("[disk%d] kind=%s attrs=%d transport=%q model=%q",
+			d.Index, d.Kind, len(d.Attrs), d.SMARTTransport, d.Model)
+		if d.SMARTReadError != "" {
+			line += " readError=" + d.SMARTReadError
+		}
+		if d.SMARTChecksumKnown && !d.SMARTChecksumValid {
+			line += " dataChecksum=INVALID"
+		}
+		if d.SMARTThresholdChecksumKnown && !d.SMARTThresholdChecksumValid {
+			line += " thresholdChecksum=INVALID"
+		}
+		log.Print(line)
+	}
 }
 
 // MergeFallbackDisks combines a native scan and the WMI fallback without

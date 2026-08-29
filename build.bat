@@ -6,6 +6,9 @@ set "GOOS=windows"
 set "GOARCH=amd64"
 set "CGO_ENABLED=0"
 
+rem Version stamped into the exe via -ldflags -X (override by env).
+if not defined SMONITOR_VERSION set "SMONITOR_VERSION=1.1.0"
+
 set "RSRCCMD="
 where rsrc >nul 2>nul
 if not errorlevel 1 set "RSRCCMD=rsrc"
@@ -27,11 +30,15 @@ set "RSRCCMD=%GOPATHDIR%\bin\rsrc.exe"
 
 :rsrc_ready
 echo [1/4] Generating manifest resource...
-"%RSRCCMD%" -manifest rsrc/app.manifest -o rsrc.syso
+if exist "%~dp0rsrc\smonitor.ico" (
+    "%RSRCCMD%" -manifest rsrc\app.manifest -ico rsrc\smonitor.ico -o rsrc.syso
+) else (
+    "%RSRCCMD%" -manifest rsrc\app.manifest -o rsrc.syso
+)
 if errorlevel 1 goto :err
 
 echo [2/4] Building smonitor.exe...
-go build -trimpath -ldflags="-s -w -H windowsgui" -o smonitor.exe
+go build -trimpath -ldflags="-s -w -H windowsgui -X smonitor/ui.Version=%SMONITOR_VERSION%" -o smonitor.exe
 if errorlevel 1 goto :err
 
 echo [3/4] Signing...

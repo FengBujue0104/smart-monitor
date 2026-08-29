@@ -38,6 +38,7 @@ func main() {
 		defer logFile.Close()
 		log.SetOutput(logFile)
 	}
+	log.Printf("smonitor %s starting (elevated=%v)", ui.Version, isAdmin())
 
 	// 立即显示窗口并后台扫描：USB/RAID 探测可能耗时数秒，同步扫描会让
 	// 双击后的窗口长时间不出现。扫描失败/无磁盘也由窗口横幅呈现，无需
