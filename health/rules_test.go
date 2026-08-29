@@ -37,6 +37,15 @@ func TestATAAlternateTemperatureAttributesUseTemperatureThresholds(t *testing.T)
 	}
 }
 
+// 低温盘：raw 低字节按 signed char 解析（smartmontools 约定），-8°C
+// 不得被无符号解析成 248°C 而误报 critical。
+func TestATANegativeTemperatureDoesNotAlert(t *testing.T) {
+	d := smart.Disk{Index: 0, Kind: smart.KindATA, Attrs: []smart.Attr{{ID: 0xC2, Raw: 0xF8}}}
+	if got := Evaluate([]smart.Disk{d}); len(got) != 0 {
+		t.Fatalf("negative temperature must not alert: %+v", got)
+	}
+}
+
 func TestATAYMTCF3UsesTemperatureThresholdsOnlyForYMTC(t *testing.T) {
 	ymtc := smart.Disk{Index: 0, Kind: smart.KindATA, Model: "ZHITAI TiPlus5000", Attrs: []smart.Attr{{ID: 0xF3, Raw: 61}}}
 	got := Evaluate([]smart.Disk{ymtc})

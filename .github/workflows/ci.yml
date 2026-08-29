@@ -35,3 +35,27 @@ jobs:
       # 主包含 walk GUI 初始化，不在 race 范围内。
       - name: Race
         run: go test -race -count=1 ./health/ ./smart/ ./ui/
+
+  # 构建可分发 exe 并上传工件：master push 与 tag 均产出，签名无证书时自动跳过。
+  build:
+    runs-on: windows-latest
+    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+
+      - name: Build exe
+        shell: cmd
+        env:
+          SMONITOR_VERSION: 1.1.0-ci.${{ github.run_number }}
+        run: build.bat
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: smonitor.exe
+          path: smonitor.exe

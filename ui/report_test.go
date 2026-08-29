@@ -154,8 +154,8 @@ func TestAttrRawStrForModelShowsKioxiaAndWDUnits(t *testing.T) {
 	}
 }
 
-// 温度属性：raw 低字节为当前温度；字节 1/2 的 min/max 仅在自洽时展开
-// （min≤当前≤max 且均非零）。KIOXIA 等布局不同的盘只显示当前温度。
+// 温度属性：raw 低字节为当前温度（signed char，低温盘报负值）；字节 1/2 的
+// min/max 仅在自洽时展开。KIOXIA 等布局不同的盘只显示当前温度。
 func TestAttrRawStrForModelShowsTemperatureAndFallsBackToRaw(t *testing.T) {
 	// WD 型 raw：当前 35°C、min 20°C、max 40°C（byte0/1/2），自洽 → 展开
 	if got := attrRawStrForModel("Generic HDD", smart.Attr{ID: 0xC2, Raw: 0x00281423, Kind: "ata"}); got != "35°C (min 20°C, max 40°C)" {
@@ -165,6 +165,10 @@ func TestAttrRawStrForModelShowsTemperatureAndFallsBackToRaw(t *testing.T) {
 	if got := attrRawStrForModel("KIOXIA-EXCERIA SATA SSD", smart.Attr{ID: 0xC2, Raw: 0x2C00130022, Kind: "ata"}); got != "34°C" {
 		t.Fatalf("KIOXIA C2 display = %q", got)
 	}
+	// 低温盘：低字节 0xF8 = -8°C，不能显示成无符号的 248°C
+	if got := attrRawStrForModel("Generic HDD", smart.Attr{ID: 0xC2, Raw: 0xF8, Kind: "ata"}); got != "-8°C" {
+		t.Fatalf("negative C2 display = %q", got)
+	}
 	// 单字节 raw（只有当前温度）
 	if got := attrRawStrForModel("Generic HDD", smart.Attr{ID: 0xC2, Raw: 61, Kind: "ata"}); got != "61°C" {
 		t.Fatalf("single-byte C2 display = %q", got)
@@ -172,6 +176,48 @@ func TestAttrRawStrForModelShowsTemperatureAndFallsBackToRaw(t *testing.T) {
 	// 未知型号的 F1 不做单位换算，显示原始值
 	if got := attrRawStrForModel("Generic SSD", smart.Attr{ID: 0xF1, Raw: 999, Kind: "ata"}); got != "999" {
 		t.Fatalf("unknown-model F1 display = %q", got)
+	}
+}
+
+// 模拟数据导出必须带标记头部，防止当真实结果反馈。
+func TestWithSimHeader(t *testing.T) {
+	plain := withSimHeader("DATA", false)
+	if plain != "DATA" || strings.Contains(plain, "模拟数据") {
+		t.Fatalf("real data must not carry sim header: %q", plain)
+	}
+	marked := withSimHeader("DATA", true)
+	if !strings.HasPrefix(marked, "【模拟数据】") || !strings.Contains(marked, "DATA") {
+		t.Fatalf("simulated data lacks header: %q", marked)
+	}
+}
+
+// 表头点击排序：按属性名升序/降序重排行序（walk.Sorter 契约）。
+func TestReportModelSortByName(t *testing.T) {
+	m := &reportModel{disks: []smart.Disk{{
+		Index: 0, Kind: smart.KindATA, Model: "T",
+		Attrs: []smart.Attr{
+			{ID: 0x0C, Name: "Power_Cycle_Count", Kind: "ata"},
+			{ID: 0x05, Name: "Reallocated_Sector_Ct", Kind: "ata"},
+			{ID: 0x09, Name: "Power_On_Hours", Kind: "ata"},
+		},
+	}}}
+	if err := m.Sort(4, walk.SortAscending); err != nil {
+		t.Fatalf("sort ascending: %v", err)
+	}
+	if m.RowCount() != 3 || m.Value(0, 4) != "Power_Cycle_Count" || m.Value(1, 4) != "Power_On_Hours" || m.Value(2, 4) != "Reallocated_Sector_Ct" {
+		t.Fatalf("ascending order wrong: %q %q %q", m.Value(0, 4), m.Value(1, 4), m.Value(2, 4))
+	}
+	if m.SortedColumn() != 4 || m.SortOrder() != walk.SortAscending {
+		t.Fatalf("sort state = col %d order %v", m.SortedColumn(), m.SortOrder())
+	}
+	if err := m.Sort(4, walk.SortDescending); err != nil {
+		t.Fatalf("sort descending: %v", err)
+	}
+	if m.Value(0, 4) != "Reallocated_Sector_Ct" {
+		t.Fatalf("descending order wrong: %q", m.Value(0, 4))
+	}
+	if !m.ColumnSortable(4) {
+		t.Fatal("column 4 must be sortable")
 	}
 }
 

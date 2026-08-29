@@ -2,6 +2,7 @@ package ui
 
 import (
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -32,9 +33,19 @@ func WriteText(s string) error {
 	gunloc := kernel32.NewProc("GlobalUnlock")
 	gfree := kernel32.NewProc("GlobalFree")
 
-	ret, _, err := open.Call(0)
+	// OpenClipboard 会被其他程序短暂占用（剪贴板监听器、输入法等），
+	// 单次调用常见瞬时失败；重试几次覆盖典型抖动窗口。
+	var ret uintptr
+	var openErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		ret, _, openErr = open.Call(0)
+		if ret != 0 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
 	if ret == 0 {
-		return clipboardCallError(err)
+		return clipboardCallError(openErr)
 	}
 	defer close.Call(0)
 

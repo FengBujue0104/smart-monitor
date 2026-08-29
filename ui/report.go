@@ -2,6 +2,9 @@ package ui
 
 import (
 	"fmt"
+	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,9 +25,11 @@ type ReportWin struct {
 	stampLbl        *walk.Label
 	copyBtn         *walk.PushButton
 	copyFullBtn     *walk.PushButton
+	saveBtn         *walk.PushButton
 	simBtn          *walk.PushButton
 	rescanBtn       *walk.PushButton
 	rescanning      bool
+	simulated       bool // 当前表格是模拟数据：复制/保存必须加标记，防止当真实结果反馈
 	closed          bool // 窗口已关闭：扫描完成回调不得再触碰已销毁的控件
 	lastHadCritical bool // 上次是否已有严重告警，用于“新出现严重告警”时蜂鸣一次
 }
@@ -149,6 +154,12 @@ func createReportWindow(rw *ReportWin, model *reportModel, status string) (*Repo
 						OnClicked: func() { rw.copyFullReport() },
 					},
 					PushButton{
+						AssignTo:  &rw.saveBtn,
+						Text:      "另存为文件…",
+						MinSize:   Size{Width: 110, Height: 30},
+						OnClicked: func() { rw.saveReportToFile() },
+					},
+					PushButton{
 						AssignTo:  &rw.simBtn,
 						Text:      "模拟异常验证",
 						MinSize:   Size{Width: 120, Height: 30},
@@ -191,24 +202,28 @@ func reportBanner(disks []smart.Disk, violations []health.Violation, status stri
 }
 
 // stampText 生成“检测时间”行。每次扫描（含重新扫描）都应刷新，
-// 否则挂机后看到的是旧的检测时间，误判数据新鲜度。
+// 否则挂机后看到的是旧的检测时间，误判数据新鲜度。版本号让真机反馈
+// 能对应到具体构建。
 func (rw *ReportWin) stampText() string {
-	return fmt.Sprintf("检测时间: %s | 主机: %s   |  注：厂商只为少数关键属性设置阈值（与 CrystalDiskInfo 一致），其余条目按 Raw/Value 动态判断",
-		time.Now().Format("2006-01-02 15:04:05"), hostName())
+	return fmt.Sprintf("检测时间: %s | 主机: %s | 版本: %s | 注：厂商只为少数关键属性设置阈值（与 CrystalDiskInfo 一致），其余条目按 Raw/Value 动态判断",
+		time.Now().Format("2006-01-02 15:04:05"), hostName(), Version)
 }
 
 // ===== 表格模型 =====
 
 type reportModel struct {
-	disks        []smart.Disk
-	violations   []health.Violation
-	rows         []reportRow
-	built        bool
-	rowsReset    walk.Event
-	rowChanged   walk.IntEvent
-	rowsChanged  walk.IntRangeEvent
-	rowsInserted walk.IntRangeEvent
-	rowsRemoved  walk.IntRangeEvent
+	disks          []smart.Disk
+	violations     []health.Violation
+	rows           []reportRow
+	built          bool
+	sortCol        int
+	sortOrder      walk.SortOrder
+	sortChangedPub walk.EventPublisher
+	rowsReset      walk.Event
+	rowChanged     walk.IntEvent
+	rowsChanged    walk.IntRangeEvent
+	rowsInserted   walk.IntRangeEvent
+	rowsRemoved    walk.IntRangeEvent
 }
 
 type reportRow struct {
@@ -303,6 +318,9 @@ func (m *reportModel) build() {
 			m.rows = append(m.rows, r)
 		}
 	}
+	if m.sortCol >= 0 {
+		m.sortRows(m.sortCol, m.sortOrder)
+	}
 	m.built = true
 }
 
@@ -320,6 +338,91 @@ func statusForSeverity(severity string) string {
 func (m *reportModel) RowCount() int {
 	m.build()
 	return len(m.rows)
+}
+
+// ===== walk.Sorter：表头点击排序 =====
+// walk 在 LVN_COLUMNCLICK 时自动调用（ColumnSortable 通过才触发）。
+// Sort 内部重建行序后必须 publish SortChanged，walk 才会重绘并画排序箭头。
+
+func (m *reportModel) ColumnSortable(col int) bool {
+	return col >= 0
+}
+
+func (m *reportModel) Sort(col int, order walk.SortOrder) error {
+	m.sortCol = col
+	m.sortOrder = order
+	m.built = false // 强制按新排序重建行
+	m.build()
+	m.sortChangedPub.Publish()
+	return nil
+}
+
+func (m *reportModel) SortChanged() *walk.Event { return m.sortChangedPub.Event() }
+func (m *reportModel) SortedColumn() int        { return m.sortCol }
+func (m *reportModel) SortOrder() walk.SortOrder {
+	return m.sortOrder
+}
+
+// sortRows 对已构建的行按列排序。数值列（属性ID/当前值/最差）可解析为整数时
+// 按数值比较，其余按字符串比较；无法解析的行（"-" 等）稳定排在数值行之后。
+func (m *reportModel) sortRows(col int, order walk.SortOrder) {
+	asc := order == walk.SortAscending
+	sort.SliceStable(m.rows, func(i, j int) bool {
+		a, b := sortKey(m.rows[i], col), sortKey(m.rows[j], col)
+		if a.numeric && b.numeric {
+			if asc {
+				return a.num < b.num
+			}
+			return a.num > b.num
+		}
+		if asc {
+			return a.str < b.str
+		}
+		return a.str > b.str
+	})
+}
+
+type sortKeyVal struct {
+	numeric bool
+	num     int64
+	str     string
+}
+
+func sortKey(r reportRow, col int) sortKeyVal {
+	var s string
+	switch col {
+	case 0:
+		s = r.disk
+	case 1:
+		s = r.kind
+	case 2:
+		if r.id < 0 {
+			return sortKeyVal{str: "\x7F", numeric: false} // 诊断行排最后
+		}
+		return sortKeyVal{numeric: true, num: int64(r.id)}
+	case 3:
+		s = r.flags
+	case 4:
+		s = r.name
+	case 5:
+		s = r.meaning
+	case 6:
+		s = r.raw
+	case 7:
+		s = r.current
+	case 8:
+		s = r.worst
+	case 9:
+		s = r.limit
+	case 10:
+		s = r.status
+	default:
+		s = ""
+	}
+	if v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+		return sortKeyVal{numeric: true, num: v}
+	}
+	return sortKeyVal{str: s}
 }
 
 // 事件必须在模型整个生命周期内保持同一实例。TableView 更换模型时会从
@@ -422,6 +525,9 @@ func attrRawStr(a smart.Attr) string {
 		return ataTempDisplayStr(a.Raw)
 	}
 	if a.ID == 0x09 {
+		// 部分老盘把分钟数放在 0x09 raw 的字节 2-3（smartmontools 需 -v 9,minutes
+		// 显式指定）。自动检测不安全：通电 >65535 小时的正常盘也会占用这些字节，
+		// 会把小时误判成分钟。在没有厂商确认前一律按小时显示。
 		return fmt.Sprintf("%d h", a.Raw)
 	}
 	if a.ID == 0x0C {
@@ -430,14 +536,14 @@ func attrRawStr(a smart.Attr) string {
 	return fmt.Sprintf("%d", a.Raw)
 }
 
-// ataTempDisplayStr 格式化 ATA 温度属性的 raw。raw 低字节是当前温度；
-// 字节 1/2 是厂牌特定的 min/max（仅当数值自洽时才展开）。KIOXIA 等布局
-// 不同的盘或只有单字节的盘只显示当前温度，避免 "min 0°C, max 19°C" 或
-// 附上 48 位巨数 raw 的荒谬展示。
+// ataTempDisplayStr 格式化 ATA 温度属性的 raw。raw 低字节是当前温度，
+// 按 smartmontools 的约定以 signed char 解析（低温盘会报负值，无符号解析
+// 会显示 232°C 这类荒谬值）；字节 1/2 是厂牌特定的 min/max（仅当数值自洽时
+// 才展开）。KIOXIA 等布局不同的盘只显示当前温度。
 func ataTempDisplayStr(raw uint64) string {
-	current := int(raw & 0xFF)
-	minimum := int((raw >> 8) & 0xFF)
-	maximum := int((raw >> 16) & 0xFF)
+	current := int(int8(raw & 0xFF))
+	minimum := int(int8((raw >> 8) & 0xFF))
+	maximum := int(int8((raw >> 16) & 0xFF))
 	if minimum > 0 && maximum > 0 && minimum <= current && current <= maximum {
 		return fmt.Sprintf("%d°C (min %d°C, max %d°C)", current, minimum, maximum)
 	}
@@ -676,6 +782,17 @@ func alertBannerColor(disks []smart.Disk, vs []health.Violation) walk.Color {
 
 // ===== 行为 =====
 
+// simReportHeader 加在模拟数据导出物的头部，防止把演示内容当真实检测结果
+// 复制/保存去反馈。
+const simReportHeader = "【模拟数据】以下为界面验证用的模拟内容，并非真实硬盘检测结果。\n"
+
+func withSimHeader(content string, simulated bool) string {
+	if simulated {
+		return simReportHeader + content
+	}
+	return content
+}
+
 func (rw *ReportWin) copyReport() {
 	// 扫描未完成时 disks 仍为空，复制会得到“未检测到异常”的假结论；
 	// 按钮已在扫描期间禁用，这里再加一层防御。
@@ -683,13 +800,15 @@ func (rw *ReportWin) copyReport() {
 		rw.showStatus("扫描尚未完成，请稍候再复制。", walk.RGB(0xB0, 0x60, 0x00))
 		return
 	}
-	rpt := buildExceptionReport(rw.disks, rw.violations)
+	rpt := withSimHeader(buildExceptionReport(rw.disks, rw.violations), rw.simulated)
 	if err := WriteText(rpt); err != nil {
 		rw.showStatus("复制失败："+err.Error(), walk.RGB(0xB0, 0x20, 0x20))
 		return
 	}
 	message := "异常条目已复制到剪贴板，可直接粘贴到反馈表格。"
-	if len(rw.violations) == 0 {
+	if rw.simulated {
+		message = "模拟数据已复制（内容带【模拟数据】标记，不会与真实结果混淆）。"
+	} else if len(rw.violations) == 0 {
 		message = "当前未发现异常，已复制状态提示。"
 	}
 	rw.showStatus(message, walk.RGB(0x1B, 0x7A, 0x2F))
@@ -701,12 +820,36 @@ func (rw *ReportWin) copyFullReport() {
 		rw.showStatus("扫描尚未完成，请稍候再复制。", walk.RGB(0xB0, 0x60, 0x00))
 		return
 	}
-	rpt := buildTextReport(rw.disks, rw.violations)
+	rpt := withSimHeader(buildTextReport(rw.disks, rw.violations), rw.simulated)
 	if err := WriteText(rpt); err != nil {
 		rw.showStatus("复制失败："+err.Error(), walk.RGB(0xB0, 0x20, 0x20))
 		return
 	}
 	rw.showStatus("完整报告已复制到剪贴板。", walk.RGB(0x1B, 0x7A, 0x2F))
+}
+
+// saveReportToFile 把完整文本报表另存为 UTF-8 文件（带 BOM，记事本直接可读）。
+func (rw *ReportWin) saveReportToFile() {
+	if rw.disks == nil {
+		rw.showStatus("扫描尚未完成，请稍候再保存。", walk.RGB(0xB0, 0x60, 0x00))
+		return
+	}
+	rpt := withSimHeader(buildTextReport(rw.disks, rw.violations), rw.simulated)
+	dlg := new(walk.FileDialog)
+	dlg.Title = "保存 S.M.A.R.T 报告"
+	dlg.Filter = "文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*"
+	dlg.FilePath = fmt.Sprintf("smonitor_%s.txt", time.Now().Format("20060102_150405"))
+	accepted, err := dlg.ShowSave(rw)
+	if err != nil || !accepted {
+		return // 用户取消
+	}
+	// UTF-8 BOM：Windows 记事本按 BOM 识别编码，避免中文乱码。
+	data := append([]byte{0xEF, 0xBB, 0xBF}, []byte(rpt)...)
+	if err := os.WriteFile(dlg.FilePath, data, 0644); err != nil {
+		rw.showStatus("保存失败："+err.Error(), walk.RGB(0xB0, 0x20, 0x20))
+		return
+	}
+	rw.showStatus("已保存到 "+dlg.FilePath, walk.RGB(0x1B, 0x7A, 0x2F))
 }
 
 func (rw *ReportWin) rescan() {
@@ -756,6 +899,7 @@ func (rw *ReportWin) rescanWith(discover func() ([]smart.Disk, error)) {
 			case len(outcome.disks) == 0:
 				rw.showStatus("未找到任何物理磁盘。", walk.RGB(0xB0, 0x60, 0x00))
 			default:
+				rw.simulated = false
 				if err := rw.setReportData(outcome.disks); err != nil {
 					rw.showStatus("刷新失败："+err.Error(), walk.RGB(0xB0, 0x20, 0x20))
 				}
@@ -769,6 +913,7 @@ func (rw *ReportWin) simulateFailures() {
 		rw.showStatus("模拟失败："+err.Error(), walk.RGB(0xB0, 0x20, 0x20))
 		return
 	}
+	rw.simulated = true
 	rw.showStatus("模拟异常验证（仅内存数据；点击“重新扫描”恢复真实磁盘）", walk.RGB(0xB0, 0x60, 0x00))
 }
 
@@ -790,7 +935,7 @@ func (rw *ReportWin) showStatus(message string, color walk.Color) {
 // setActionsEnabled 在扫描期间禁用所有操作按钮。扫描未完成时“复制异常条目”
 // 会复制出“未检测到异常”的假结论，“重新扫描”/“模拟异常验证”也不该并发触发。
 func (rw *ReportWin) setActionsEnabled(enabled bool) {
-	for _, b := range []*walk.PushButton{rw.copyBtn, rw.copyFullBtn, rw.simBtn, rw.rescanBtn} {
+	for _, b := range []*walk.PushButton{rw.copyBtn, rw.copyFullBtn, rw.saveBtn, rw.simBtn, rw.rescanBtn} {
 		if b != nil {
 			b.SetEnabled(enabled)
 		}
